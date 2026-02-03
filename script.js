@@ -2,6 +2,13 @@
 let video, particleCanvas, particleCtx, debugCanvas, debugCtx, personCanvas, personCtx;
 let faceDetection, selfieSegmentation;
 let particles = [];
+
+// WebGL variables
+let gl, shaderProgram;
+let particleBuffer, particleData;
+let textureAtlas, atlasCanvas, atlasCtx;
+let charMap = {}; // Maps characters to texture coordinates
+let asciiOverlayCanvas, asciiOverlayCtx; // Separate canvas for ASCII filter overlay
 let previousHeadPosition = null;
 let motionThreshold = 22;
 let isBopping = false;
@@ -12,6 +19,12 @@ let fps = 0;
 let particlesBehind = true;
 let showSegmentation = false;
 let asciiMode = false;
+
+// Performance optimization variables
+let detectionFrameSkip = 0;
+const DETECTION_INTERVAL = 2; // Run face detection every 2 frames
+const MAX_PARTICLES = 300; // Limit total particles for performance
+let lastAnimateTime = performance.now();
 
 // Recording variables
 let mediaRecorder = null;
@@ -43,7 +56,9 @@ let particleSettings = {
     particleCount: 8,
     useCustomColors: false,
     primaryColor: '#FFD700',
-    secondaryColor: '#FF6347'
+    secondaryColor: '#FF6347',
+    asciiFontSize: 8,
+    asciiDensity: 1.0
 };
 
 // Particle types
@@ -151,30 +166,23 @@ class Particle {
         }
     }
 
-    update() {
-        this.x += this.vx;
-        this.y += this.vy;
-        this.vy += 0.12 * particleSettings.gravityMultiplier; // Gravity with multiplier
+    update(deltaTime = 1) {
+        this.x += this.vx * deltaTime;
+        this.y += this.vy * deltaTime;
+        this.vy += 0.12 * particleSettings.gravityMultiplier * deltaTime; // Gravity with multiplier
         this.vx *= 0.99; // Air resistance (reduced for more movement)
         this.age++;
-        this.rotation += this.rotationSpeed * 1.5;
+        this.rotation += this.rotationSpeed * deltaTime;
 
         return this.age < this.lifetime;
     }
 
     draw(ctx) {
-        const alpha = 1 - (this.age / this.lifetime);
-        ctx.save();
-        ctx.globalAlpha = alpha;
-        ctx.translate(this.x, this.y);
-        ctx.rotate(this.rotation);
+        // This method is now just for compatibility - actual drawing is done in batch
+    }
 
-        // Debug: log first few particles
-        if (this.age === 1) {
-            console.log('Drawing particle at:', this.x, this.y, 'color:', this.color, 'size:', this.size);
-        }
-
-        // ASCII character sets by effect type
+    // Get character for this particle
+    getChar() {
         const asciiSets = {
             sparks: ['*', '+', 'x', '✦', '✧', '★', '☆'],
             hearts: ['♥', '❤', '♡', '❥', '💕'],
@@ -185,32 +193,8 @@ class Particle {
             rainbow: ['◆', '◇', '◈', '◊', '◘', '◙'],
             custom: ['#', '@', '$', '%', '&']
         };
-
-        // Get character set for current particle type
         const chars = asciiSets[currentParticleType] || asciiSets.sparks;
-        const char = chars[Math.floor(Math.abs(this.rotation * 10)) % chars.length];
-
-        // Handle custom images as fallback
-        if (this.shape === 'custom' && customImages.length > 0 && this.customImageIndex !== undefined) {
-            const img = customImages[this.customImageIndex];
-            if (img.complete && img.naturalHeight !== 0) {
-                ctx.drawImage(img, -this.size / 2, -this.size / 2, this.size, this.size);
-            }
-        } else {
-            // Draw ASCII character
-            ctx.fillStyle = this.color;
-            ctx.font = `bold ${this.size}px monospace`;
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-
-            // Glow effect
-            ctx.shadowBlur = 15;
-            ctx.shadowColor = this.color;
-
-            ctx.fillText(char, 0, 0);
-        }
-
-        ctx.restore();
+        return chars[Math.floor(Math.abs(this.rotation * 10)) % chars.length];
     }
 
     drawHeart(ctx) {
@@ -310,15 +294,327 @@ class Particle {
     }
 }
 
+// WebGL Initialization
+function initWebGL() {
+    gl = particleCanvas.getContext('webgl2', { alpha: true, premultipliedAlpha: false });
+    if (!gl) {
+        console.error('WebGL2 not supported, falling back to WebGL1');
+        gl = particleCanvas.getContext('webgl', { alpha: true, premultipliedAlpha: false });
+    }
+    if (!gl) {
+        alert('WebGL not supported!');
+        return;
+    }
+
+    // Enable blending for transparency
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    // Create shaders
+    const vertexShaderSource = `
+        attribute vec2 a_position;
+        attribute vec2 a_vertexOffset;
+        attribute vec2 a_texCoord;
+        attribute vec4 a_color;
+        attribute float a_alpha;
+        attribute float a_size;
+        attribute float a_rotation;
+        
+        uniform vec2 u_resolution;
+        
+        varying vec2 v_texCoord;
+        varying vec4 v_color;
+        varying float v_alpha;
+        
+        void main() {
+            // Rotate the vertex offset
+            float c = cos(a_rotation);
+            float s = sin(a_rotation);
+            vec2 rotated = vec2(
+                a_vertexOffset.x * c - a_vertexOffset.y * s,
+                a_vertexOffset.x * s + a_vertexOffset.y * c
+            );
+            
+            // Scale by size
+            vec2 scaled = rotated * a_size;
+            
+            // Add position
+            vec2 position = a_position + scaled;
+            
+            // Convert to clip space
+            vec2 clipSpace = (position / u_resolution) * 2.0 - 1.0;
+            clipSpace.y = -clipSpace.y;
+            
+            gl_Position = vec4(clipSpace, 0, 1);
+            v_texCoord = a_texCoord;
+            v_color = a_color;
+            v_alpha = a_alpha;
+        }
+    `;
+
+    const fragmentShaderSource = `
+        precision mediump float;
+        
+        uniform sampler2D u_texture;
+        
+        varying vec2 v_texCoord;
+        varying vec4 v_color;
+        varying float v_alpha;
+        
+        void main() {
+            vec4 texColor = texture2D(u_texture, v_texCoord);
+            
+            // Tint the white texture with particle color
+            vec3 finalColor = texColor.rgb * v_color.rgb;
+            float finalAlpha = texColor.a * v_alpha * v_color.a;
+            
+            gl_FragColor = vec4(finalColor, finalAlpha);
+        }
+    `;
+
+    // Compile shaders
+    const vertexShader = createShader(gl, gl.VERTEX_SHADER, vertexShaderSource);
+    const fragmentShader = createShader(gl, gl.FRAGMENT_SHADER, fragmentShaderSource);
+
+    // Create program
+    shaderProgram = createProgram(gl, vertexShader, fragmentShader);
+
+    // Create texture atlas for ASCII characters
+    createTextureAtlas();
+
+    // Create particle buffer
+    particleBuffer = gl.createBuffer();
+    particleData = new Float32Array(MAX_PARTICLES * 6 * 13); // 6 vertices per particle, 13 floats per vertex
+
+    console.log('WebGL initialized successfully');
+}
+
+function createShader(gl, type, source) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        console.error('Shader compile error:', gl.getShaderInfoLog(shader));
+        gl.deleteShader(shader);
+        return null;
+    }
+
+    return shader;
+}
+
+function createProgram(gl, vertexShader, fragmentShader) {
+    const program = gl.createProgram();
+    gl.attachShader(program, vertexShader);
+    gl.attachShader(program, fragmentShader);
+    gl.linkProgram(program);
+
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        console.error('Program link error:', gl.getProgramInfoLog(program));
+        return null;
+    }
+
+    return program;
+}
+
+function createTextureAtlas() {
+    // Create canvas for texture atlas
+    atlasCanvas = document.createElement('canvas');
+    atlasCanvas.width = 1024;
+    atlasCanvas.height = 1024;
+    atlasCtx = atlasCanvas.getContext('2d');
+
+    // Clear with transparent background
+    atlasCtx.clearRect(0, 0, atlasCanvas.width, atlasCanvas.height);
+
+    // All unique characters across all particle types
+    const allChars = [
+        '*', '+', 'x', '✦', '✧', '★', '☆',
+        '♥', '❤', '♡', '❥', '💕',
+        '○', '◯', '⊙', '◎', '●', '◉',
+        '♪', '♫', '♬', '♩', '♭', '♮', '♯',
+        '▪', '▫', '■', '□', '▬', '▲', '△',
+        '◆', '◇', '◈', '◊', '◘', '◙',
+        '#', '@', '$', '%', '&'
+    ];
+
+    // Remove duplicates
+    const uniqueChars = [...new Set(allChars)];
+
+    // Render each character to atlas
+    const charSize = 128;
+    const charsPerRow = Math.floor(atlasCanvas.width / charSize);
+
+    atlasCtx.font = 'bold 96px monospace';
+    atlasCtx.textAlign = 'center';
+    atlasCtx.textBaseline = 'middle';
+    atlasCtx.fillStyle = 'white';
+
+    // Add strong glow effect to match original
+    atlasCtx.shadowBlur = 30;
+    atlasCtx.shadowColor = 'white';
+
+    uniqueChars.forEach((char, i) => {
+        const col = i % charsPerRow;
+        const row = Math.floor(i / charsPerRow);
+        const x = col * charSize + charSize / 2;
+        const y = row * charSize + charSize / 2;
+
+        atlasCtx.fillText(char, x, y);
+
+        // Store texture coordinates (normalized 0-1)
+        charMap[char] = {
+            x: (col * charSize) / atlasCanvas.width,
+            y: (row * charSize) / atlasCanvas.height,
+            width: charSize / atlasCanvas.width,
+            height: charSize / atlasCanvas.height
+        };
+    });
+
+    // Reset shadow
+    atlasCtx.shadowBlur = 0;
+
+    // Create WebGL texture from atlas
+    textureAtlas = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, textureAtlas);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlasCanvas);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    console.log('Texture atlas created with', uniqueChars.length, 'characters');
+}
+
+function drawParticlesBatch() {
+    if (particles.length === 0) return;
+
+    gl.useProgram(shaderProgram);
+
+    // Set uniforms
+    const resolutionLocation = gl.getUniformLocation(shaderProgram, 'u_resolution');
+    gl.uniform2f(resolutionLocation, particleCanvas.width, particleCanvas.height);
+
+    const textureLocation = gl.getUniformLocation(shaderProgram, 'u_texture');
+    gl.uniform1i(textureLocation, 0);
+
+    // Bind texture
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, textureAtlas);
+
+    // Build vertex data for all particles
+    let dataIndex = 0;
+    particles.forEach(particle => {
+        const char = particle.getChar();
+        const texCoords = charMap[char];
+        if (!texCoords) return;
+
+        const alpha = 1 - (particle.age / particle.lifetime);
+
+        // Parse color (handle both hex and rgba)
+        let r = 1, g = 1, b = 1, a = 1;
+        if (particle.color.startsWith('#')) {
+            const hex = particle.color.slice(1);
+            r = parseInt(hex.substr(0, 2), 16) / 255;
+            g = parseInt(hex.substr(2, 2), 16) / 255;
+            b = parseInt(hex.substr(4, 2), 16) / 255;
+        } else if (particle.color.startsWith('rgba')) {
+            const values = particle.color.match(/[\d.]+/g);
+            r = parseFloat(values[0]) / 255;
+            g = parseFloat(values[1]) / 255;
+            b = parseFloat(values[2]) / 255;
+            a = parseFloat(values[3]);
+        }
+
+        // Create quad (2 triangles = 6 vertices)
+        // Each vertex: x, y, offsetX, offsetY, texX, texY, r, g, b, a, alpha, size, rotation
+        const halfSize = particle.size / 2;
+
+        // Vertex positions (offsets from center) and corresponding texture coords
+        const quadData = [
+            // Triangle 1
+            { offset: [-1, -1], tex: [texCoords.x, texCoords.y] },
+            { offset: [1, -1], tex: [texCoords.x + texCoords.width, texCoords.y] },
+            { offset: [1, 1], tex: [texCoords.x + texCoords.width, texCoords.y + texCoords.height] },
+            // Triangle 2
+            { offset: [-1, -1], tex: [texCoords.x, texCoords.y] },
+            { offset: [1, 1], tex: [texCoords.x + texCoords.width, texCoords.y + texCoords.height] },
+            { offset: [-1, 1], tex: [texCoords.x, texCoords.y + texCoords.height] }
+        ];
+
+        quadData.forEach(vertex => {
+            particleData[dataIndex++] = particle.x; // position x
+            particleData[dataIndex++] = particle.y; // position y
+            particleData[dataIndex++] = vertex.offset[0]; // vertex offset x
+            particleData[dataIndex++] = vertex.offset[1]; // vertex offset y
+            particleData[dataIndex++] = vertex.tex[0]; // texture coord x
+            particleData[dataIndex++] = vertex.tex[1]; // texture coord y
+            particleData[dataIndex++] = r; // color r
+            particleData[dataIndex++] = g; // color g
+            particleData[dataIndex++] = b; // color b
+            particleData[dataIndex++] = a; // color a
+            particleData[dataIndex++] = alpha; // particle alpha
+            particleData[dataIndex++] = halfSize; // size
+            particleData[dataIndex++] = particle.rotation; // rotation
+        });
+    });
+
+    // Upload data to GPU
+    gl.bindBuffer(gl.ARRAY_BUFFER, particleBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, particleData.subarray(0, dataIndex), gl.DYNAMIC_DRAW);
+
+    // Setup attributes
+    const stride = 13 * 4; // 13 floats per vertex, 4 bytes per float
+
+    const positionLoc = gl.getAttribLocation(shaderProgram, 'a_position');
+    gl.enableVertexAttribArray(positionLoc);
+    gl.vertexAttribPointer(positionLoc, 2, gl.FLOAT, false, stride, 0);
+
+    const vertexOffsetLoc = gl.getAttribLocation(shaderProgram, 'a_vertexOffset');
+    gl.enableVertexAttribArray(vertexOffsetLoc);
+    gl.vertexAttribPointer(vertexOffsetLoc, 2, gl.FLOAT, false, stride, 2 * 4);
+
+    const texCoordLoc = gl.getAttribLocation(shaderProgram, 'a_texCoord');
+    gl.enableVertexAttribArray(texCoordLoc);
+    gl.vertexAttribPointer(texCoordLoc, 2, gl.FLOAT, false, stride, 4 * 4);
+
+    const colorLoc = gl.getAttribLocation(shaderProgram, 'a_color');
+    gl.enableVertexAttribArray(colorLoc);
+    gl.vertexAttribPointer(colorLoc, 4, gl.FLOAT, false, stride, 6 * 4);
+
+    const alphaLoc = gl.getAttribLocation(shaderProgram, 'a_alpha');
+    gl.enableVertexAttribArray(alphaLoc);
+    gl.vertexAttribPointer(alphaLoc, 1, gl.FLOAT, false, stride, 10 * 4);
+
+    const sizeLoc = gl.getAttribLocation(shaderProgram, 'a_size');
+    gl.enableVertexAttribArray(sizeLoc);
+    gl.vertexAttribPointer(sizeLoc, 1, gl.FLOAT, false, stride, 11 * 4);
+
+    const rotationLoc = gl.getAttribLocation(shaderProgram, 'a_rotation');
+    gl.enableVertexAttribArray(rotationLoc);
+    gl.vertexAttribPointer(rotationLoc, 1, gl.FLOAT, false, stride, 12 * 4);
+
+    // Draw all particles in one call
+    gl.drawArrays(gl.TRIANGLES, 0, particles.length * 6);
+}
+
 // Initialize
 async function init() {
     video = document.getElementById('webcam');
     particleCanvas = document.getElementById('particleCanvas');
-    particleCtx = particleCanvas.getContext('2d');
     personCanvas = document.getElementById('personCanvas');
     personCtx = personCanvas.getContext('2d');
     debugCanvas = document.getElementById('debugCanvas');
     debugCtx = debugCanvas.getContext('2d');
+
+    // Create ASCII overlay canvas (for ASCII filter)
+    asciiOverlayCanvas = document.createElement('canvas');
+    asciiOverlayCtx = asciiOverlayCanvas.getContext('2d');
+    asciiOverlayCanvas.style.position = 'absolute';
+    asciiOverlayCanvas.style.top = '0';
+    asciiOverlayCanvas.style.left = '0';
+    asciiOverlayCanvas.style.pointerEvents = 'none';
+    particleCanvas.parentElement.appendChild(asciiOverlayCanvas);
 
     // Setup webcam
     try {
@@ -346,8 +642,13 @@ async function init() {
         personCanvas.height = video.videoHeight;
         debugCanvas.width = video.videoWidth;
         debugCanvas.height = video.videoHeight;
+        asciiOverlayCanvas.width = video.videoWidth;
+        asciiOverlayCanvas.height = video.videoHeight;
 
         console.log('Canvas initialized:', particleCanvas.width, 'x', particleCanvas.height);
+
+        // Initialize WebGL for particles
+        initWebGL();
 
         // Get webcam device info
         const videoTrack = stream.getVideoTracks()[0];
@@ -563,10 +864,12 @@ function onResults(results) {
                 document.getElementById('bopping').textContent = 'Yes';
                 document.getElementById('bopping').style.color = '#7FFF00';
 
-                // Create more particles for better visual effect
-                console.log('Creating particles at position:', displayX, headY);
-                for (let i = 0; i < particleSettings.particleCount; i++) {
-                    particles.push(new Particle(displayX, headY, currentParticleType));
+                // Create particles only if under the limit
+                if (particles.length < MAX_PARTICLES) {
+                    const particlesToCreate = Math.min(particleSettings.particleCount, MAX_PARTICLES - particles.length);
+                    for (let i = 0; i < particlesToCreate; i++) {
+                        particles.push(new Particle(displayX, headY, currentParticleType));
+                    }
                 }
             } else {
                 isBopping = false;
@@ -587,6 +890,11 @@ function onResults(results) {
 
 // Animation loop
 function animate() {
+    // Calculate delta time for smooth physics
+    const currentTime = performance.now();
+    const deltaTime = Math.min((currentTime - lastAnimateTime) / 16.67, 2); // Normalize to 60fps, cap at 2x
+    lastAnimateTime = currentTime;
+
     // Calculate FPS
     frameCount++;
     const now = Date.now();
@@ -598,20 +906,23 @@ function animate() {
     }
 
     // Clear particle canvas
-    particleCtx.clearRect(0, 0, particleCanvas.width, particleCanvas.height);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
 
-    // Update and draw particles
-    particles = particles.filter(particle => {
-        const alive = particle.update();
-        if (alive) {
-            particle.draw(particleCtx);
-        }
-        return alive;
-    });
+    // Update particles with delta time
+    particles = particles.filter(particle => particle.update(deltaTime));
+
+    // Batch render all particles with WebGL
+    if (particles.length > 0) {
+        drawParticlesBatch();
+    }
 
     // Apply ASCII filter if enabled
     if (asciiMode) {
         applyASCIIFilter();
+        asciiOverlayCanvas.style.display = 'block';
+    } else {
+        asciiOverlayCanvas.style.display = 'none';
     }
 
     // Update particle count
@@ -623,52 +934,64 @@ function animate() {
 // ASCII Art Filter - converts rendered particles to density-based ASCII
 function applyASCIIFilter() {
     const charSet = ' .:-=+*#%@$';
-    const fontSize = 8;
-    const charWidth = fontSize * 0.6;
-    const charHeight = fontSize;
+    const fontSize = particleSettings.asciiFontSize;
+    const charWidth = (fontSize * 0.6) / particleSettings.asciiDensity;
+    const charHeight = fontSize / particleSettings.asciiDensity;
 
-    // Get image data from particle canvas
-    const imageData = particleCtx.getImageData(0, 0, particleCanvas.width, particleCanvas.height);
-    const data = imageData.data;
+    // Read WebGL canvas pixels
+    const pixels = new Uint8Array(particleCanvas.width * particleCanvas.height * 4);
+    gl.readPixels(0, 0, particleCanvas.width, particleCanvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
 
-    // Clear canvas with transparent background
-    particleCtx.clearRect(0, 0, particleCanvas.width, particleCanvas.height);
+    // Convert to Uint32Array for faster access
+    const data = new Uint32Array(pixels.buffer);
 
-    // Set up text rendering
-    particleCtx.font = `${fontSize}px monospace`;
-    particleCtx.textAlign = 'left';
-    particleCtx.textBaseline = 'top';
+    // Clear WebGL canvas to hide original particles (ASCII replaces them)
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    // Clear ASCII overlay and render ASCII art
+    asciiOverlayCtx.clearRect(0, 0, asciiOverlayCanvas.width, asciiOverlayCanvas.height);
+
+    // Set up text rendering on overlay
+    asciiOverlayCtx.font = `${fontSize}px monospace`;
+    asciiOverlayCtx.textAlign = 'left';
+    asciiOverlayCtx.textBaseline = 'top';
+    asciiOverlayCtx.shadowBlur = 3;
+
+    const width = particleCanvas.width;
+    const charSetLen = charSet.length - 1;
 
     // Sample and convert to ASCII
     for (let y = 0; y < particleCanvas.height; y += charHeight) {
+        const rowOffset = Math.floor(y) * width;
         for (let x = 0; x < particleCanvas.width; x += charWidth) {
-            // Sample pixel at this position
-            const pixelIndex = (Math.floor(y) * particleCanvas.width + Math.floor(x)) * 4;
-            const r = data[pixelIndex];
-            const g = data[pixelIndex + 1];
-            const b = data[pixelIndex + 2];
-            const a = data[pixelIndex + 3];
+            // Sample pixel at this position (RGBA as single 32-bit value)
+            const pixel = data[rowOffset + Math.floor(x)];
+            const a = (pixel >> 24) & 0xff;
 
             // Skip if transparent
             if (a < 10) continue;
+
+            const r = pixel & 0xff;
+            const g = (pixel >> 8) & 0xff;
+            const b = (pixel >> 16) & 0xff;
 
             // Calculate brightness (0-255)
             const brightness = (r + g + b) / 3;
 
             // Map brightness to character
-            const charIndex = Math.floor((brightness / 255) * (charSet.length - 1));
+            const charIndex = Math.floor((brightness / 255) * charSetLen);
             const char = charSet[charIndex];
 
             // Draw character with original color
-            particleCtx.fillStyle = `rgba(${r}, ${g}, ${b}, ${a / 255})`;
-            particleCtx.shadowBlur = 5;
-            particleCtx.shadowColor = `rgb(${r}, ${g}, ${b})`;
-            particleCtx.fillText(char, x, y);
+            asciiOverlayCtx.fillStyle = `rgba(${r},${g},${b},${a / 255})`;
+            asciiOverlayCtx.shadowColor = `rgb(${r},${g},${b})`;
+            asciiOverlayCtx.fillText(char, x, y);
         }
     }
 
     // Reset shadow
-    particleCtx.shadowBlur = 0;
+    asciiOverlayCtx.shadowBlur = 0;
 }
 
 // Setup image upload
@@ -818,6 +1141,20 @@ function setupSliders() {
         particleSettings.secondaryColor = e.target.value;
     });
 
+    // ASCII font size slider
+    const asciiFontSlider = document.getElementById('asciiFontSlider');
+    asciiFontSlider.addEventListener('input', (e) => {
+        particleSettings.asciiFontSize = parseInt(e.target.value);
+        document.getElementById('asciiFontValue').textContent = e.target.value;
+    });
+
+    // ASCII density slider
+    const asciiDensitySlider = document.getElementById('asciiDensitySlider');
+    asciiDensitySlider.addEventListener('input', (e) => {
+        particleSettings.asciiDensity = parseFloat(e.target.value);
+        document.getElementById('asciiDensityValue').textContent = e.target.value + 'x';
+    });
+
     // Reset button
     const resetBtn = document.getElementById('resetBtn');
     resetBtn.addEventListener('click', resetSettings);
@@ -834,7 +1171,9 @@ function resetSettings() {
         particleCount: 8,
         useCustomColors: false,
         primaryColor: '#FFD700',
-        secondaryColor: '#FF6347'
+        secondaryColor: '#FF6347',
+        asciiFontSize: 8,
+        asciiDensity: 1.0
     };
 
     // Reset motion threshold
@@ -878,6 +1217,11 @@ function resetSettings() {
     document.getElementById('customColorsToggle').checked = false;
     document.getElementById('primaryColor').value = '#FFD700';
     document.getElementById('secondaryColor').value = '#FF6347';
+
+    document.getElementById('asciiFontSlider').value = 8;
+    document.getElementById('asciiFontValue').textContent = '8';
+    document.getElementById('asciiDensitySlider').value = 1.0;
+    document.getElementById('asciiDensityValue').textContent = '1.0x';
 
     // Trigger behind toggle change to update canvas classes
     if (!particlesBehind) {
@@ -1116,8 +1460,13 @@ function compositeToOutputCanvas() {
     outputCtx.drawImage(video, 0, 0, outputCanvas.width, outputCanvas.height);
     outputCtx.restore();
 
-    // Draw particles
+    // Draw particles (WebGL canvas - use directly, no need for transformation)
     outputCtx.drawImage(particleCanvas, 0, 0, outputCanvas.width, outputCanvas.height);
+
+    // Draw ASCII overlay if ASCII mode is enabled
+    if (asciiMode) {
+        outputCtx.drawImage(asciiOverlayCanvas, 0, 0, outputCanvas.width, outputCanvas.height);
+    }
 
     // Draw person canvas if particles behind mode
     if (particlesBehind && !showSegmentation) {
