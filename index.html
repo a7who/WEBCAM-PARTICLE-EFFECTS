@@ -1,0 +1,296 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Webcam Particle Effects</title>
+    <link rel="stylesheet" href="style.css">
+    <link href="https://fonts.googleapis.com/css2?family=Space+Mono:ital,wght@0,400;0,700;1,400&display=swap"
+        rel="stylesheet">
+</head>
+
+<body>
+    <div class="app-container">
+        <!-- LEFT SIDEBAR -->
+        <aside class="sidebar left-sidebar">
+            <div class="brand">WebcamFX</div>
+
+            <div class="section">
+                <div class="section-header">- Input</div>
+                <div class="section-content">
+                    <div class="file-drop-zone">
+                        <label for="imageUpload">
+                            <span>Drop file or click to browse</span>
+                            <small>PNG (Max 5)</small>
+                        </label>
+                        <input type="file" id="imageUpload" accept="image/png" multiple>
+                    </div>
+                    <div id="uploadedImages" class="uploaded-images-grid"></div>
+                </div>
+            </div>
+
+            <div class="section">
+                <div class="section-header">- Effects</div>
+                <ul class="effect-list" id="effectSelectionList">
+                    <li data-value="sparks" class="active">Pixelated Sparks</li>
+                    <li data-value="hearts">Happy Hearts</li>
+                    <li data-value="stars">Sparkle Stars</li>
+                    <li data-value="bubbles">Joy Bubbles</li>
+                    <li data-value="music">Musical Notes</li>
+                    <li data-value="confetti">Confetti</li>
+                    <li data-value="rainbow">Rainbow Trails</li>
+                    <li data-value="custom">Custom Images</li>
+                </ul>
+                <select id="particleType" style="visibility: hidden; height: 0;">
+                    <option value="sparks">Pixelated Sparks</option>
+                    <option value="hearts">Happy Hearts</option>
+                    <option value="stars">Sparkle Stars</option>
+                    <option value="bubbles">Joy Bubbles</option>
+                    <option value="music">Musical Notes</option>
+                    <option value="confetti">Confetti</option>
+                    <option value="rainbow">Rainbow Trails</option>
+                    <option value="custom">Custom Images</option>
+                </select>
+            </div>
+
+            <div class="section">
+                <div class="section-header">+ Presets</div>
+                <div class="section-content">
+                    <button class="btn-action" id="savePresetBtn">Save Current Settings</button>
+                    <ul class="preset-list" id="presetList"></ul>
+                </div>
+            </div>
+        </aside>
+
+        <!-- CENTER VIEWPORT -->
+        <main class="viewport">
+            <div class="canvas-wrapper">
+                <canvas id="particleCanvas"></canvas>
+                <video id="webcam" autoplay playsinline></video>
+                <canvas id="personCanvas"></canvas>
+                <canvas id="debugCanvas"></canvas>
+            </div>
+            <div class="viewport-status" id="viewportStatus">Awaiting Input...</div>
+        </main>
+
+        <!-- RIGHT SIDEBAR -->
+        <aside class="sidebar right-sidebar">
+            <div class="section">
+                <div class="section-header">- Settings</div>
+                <div class="section-content">
+                    <div class="params-group">
+                        <div class="param-label">Particles</div>
+
+                        <div class="control-row">
+                            <label>Size</label>
+                            <div class="control-input">
+                                <span id="sizeValue">1.0</span>
+                                <input type="range" id="sizeSlider" min="0.5" max="2.5" step="0.1" value="1.0">
+                            </div>
+                        </div>
+
+                        <div class="control-row">
+                            <label>Count</label>
+                            <div class="control-input">
+                                <span id="countValue">8</span>
+                                <input type="range" id="countSlider" min="3" max="20" step="1" value="8">
+                            </div>
+                        </div>
+
+                        <div class="control-row">
+                            <label>Speed</label>
+                            <div class="control-input">
+                                <span id="speedValue">1.0</span>
+                                <input type="range" id="speedSlider" min="0.5" max="2.5" step="0.1" value="1.0">
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="params-group">
+                        <div class="param-label">Physics</div>
+
+                        <div class="control-row">
+                            <label>Gravity</label>
+                            <div class="control-input">
+                                <span id="gravityValue">1.0</span>
+                                <input type="range" id="gravitySlider" min="0" max="2" step="0.1" value="1.0">
+                            </div>
+                        </div>
+
+                        <div class="control-row">
+                            <label>Spread</label>
+                            <div class="control-input">
+                                <span id="spreadValue">1.0</span>
+                                <input type="range" id="spreadSlider" min="0.5" max="2.5" step="0.1" value="1.0">
+                            </div>
+                        </div>
+
+                        <div class="control-row">
+                            <label>Duration</label>
+                            <div class="control-input">
+                                <span id="durationValue">1.0</span>
+                                <input type="range" id="durationSlider" min="0.5" max="3" step="0.1" value="1.0">
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="params-group">
+                        <div class="param-label">Mode</div>
+
+                        <div class="control-row">
+                            <label>Bop Sensitivity</label>
+                            <div class="control-input">
+                                <span id="sensitivityValue">1.0x</span>
+                                <input type="range" id="sensitivitySlider" min="0.3" max="2.0" step="0.1" value="1.0">
+                            </div>
+                        </div>
+
+                        <div class="control-row checkbox-row">
+                            <label for="behindToggle">Behind Subject</label>
+                            <input type="checkbox" id="behindToggle" checked>
+                        </div>
+
+                        <div class="control-row checkbox-row">
+                            <label for="asciiToggle">ASCII Mode</label>
+                            <input type="checkbox" id="asciiToggle">
+                        </div>
+
+                        <div class="control-row checkbox-row">
+                            <label for="segmentationToggle">Debug Mask</label>
+                            <input type="checkbox" id="segmentationToggle">
+                        </div>
+                    </div>
+
+                    <div class="params-group">
+                        <div class="param-label">Colors</div>
+
+                        <div class="control-row checkbox-row">
+                            <label for="customColorsToggle">Custom Colors</label>
+                            <input type="checkbox" id="customColorsToggle">
+                        </div>
+
+                        <div class="control-row">
+                            <label>Primary</label>
+                            <input type="color" id="primaryColor" value="#FFD700"
+                                style="width: 60px; height: 24px; border: 1px solid var(--border-color); background: transparent; cursor: pointer;">
+                        </div>
+
+                        <div class="control-row">
+                            <label>Secondary</label>
+                            <input type="color" id="secondaryColor" value="#FF6347"
+                                style="width: 60px; height: 24px; border: 1px solid var(--border-color); background: transparent; cursor: pointer;">
+                        </div>
+                    </div>
+
+                    <div class="params-group">
+                        <div class="param-label">ASCII Filter</div>
+
+                        <div class="control-row">
+                            <label>Font Size</label>
+                            <div class="control-input">
+                                <span id="asciiFontValue">8</span>
+                                <input type="range" id="asciiFontSlider" min="4" max="20" step="1" value="8">
+                            </div>
+                        </div>
+
+                        <div class="control-row">
+                            <label>Density</label>
+                            <div class="control-input">
+                                <span id="asciiDensityValue">1.0x</span>
+                                <input type="range" id="asciiDensitySlider" min="0.5" max="2.0" step="0.1" value="1.0">
+                            </div>
+                        </div>
+                    </div>
+
+                    <button class="btn-action" id="resetBtn" style="margin-top: 16px;">Reset to Default</button>
+                </div>
+            </div>
+
+            <div class="section">
+                <div class="section-header">+ Processing</div>
+                <div class="section-content">
+                    <div class="debug-grid">
+                        <div class="debug-row"><span>Face:</span> <span id="faceDetected">No</span></div>
+                        <div class="debug-row"><span>Pos:</span> <span id="headPosition">0,0</span></div>
+                        <div class="debug-row"><span>Motion:</span> <span id="motionLevel">0</span></div>
+                        <div class="debug-row"><span>Bop:</span> <span id="bopping">No</span></div>
+                        <div class="debug-row"><span>Count:</span> <span id="particleCount">0</span></div>
+                        <div class="debug-row"><span>FPS:</span> <span id="fps">0</span></div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="section">
+                <div class="section-header">- Export</div>
+                <div class="section-content">
+                    <div class="params-group">
+                        <div class="param-label">Recording Settings</div>
+
+                        <div class="control-row">
+                            <label>Resolution</label>
+                            <select id="resolutionSelect" class="export-select">
+                                <option value="1080p">1080p (1920x1080)</option>
+                                <option value="720p">720p (1280x720)</option>
+                                <option value="4k">4K (3840x2160)</option>
+                            </select>
+                        </div>
+
+                        <div class="control-row">
+                            <label>Framerate</label>
+                            <select id="framerateSelect" class="export-select">
+                                <option value="30">30 fps</option>
+                                <option value="60" selected>60 fps</option>
+                            </select>
+                        </div>
+
+                        <div class="control-row">
+                            <label>Format</label>
+                            <select id="formatSelect" class="export-select">
+                                <option value="auto" selected>Auto (Best)</option>
+                                <option value="mp4-h265">MP4 H.265</option>
+                                <option value="mp4-h264">MP4 H.264</option>
+                                <option value="webm-vp9">WebM VP9</option>
+                                <option value="webm-vp8">WebM VP8</option>
+                            </select>
+                        </div>
+
+                        <div class="control-row">
+                            <label>Bitrate</label>
+                            <select id="bitrateSelect" class="export-select">
+                                <option value="20000000">20 Mbps</option>
+                                <option value="50000000" selected>50 Mbps</option>
+                                <option value="80000000">80 Mbps</option>
+                                <option value="120000000">120 Mbps</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <button class="btn-action" id="recordBtn">Start Recording</button>
+                    <div id="recordingStatus"
+                        style="display: none; color: var(--accent); text-align: center; margin-top: 8px; font-size: 10px;">
+                        <span id="recordingTime">00:00</span>
+                    </div>
+                </div>
+            </div>
+        </aside>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_detection"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils"></script>
+    <script src="script.js"></script>
+    <script>
+        document.querySelectorAll('.effect-list li').forEach(item => {
+            item.addEventListener('click', () => {
+                document.querySelectorAll('.effect-list li').forEach(li => li.classList.remove('active'));
+                item.classList.add('active');
+                const select = document.getElementById('particleType');
+                select.value = item.getAttribute('data-value');
+                select.dispatchEvent(new Event('change'));
+            });
+        });
+    </script>
+</body>
+
+</html>
